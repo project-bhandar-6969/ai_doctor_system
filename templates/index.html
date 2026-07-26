@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>MediBook — Doctor Appointment System</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+
+<header class="header">
+  <div class="header-inner">
+    <div class="logo">
+      <span class="logo-icon">🏥</span>
+      <span class="logo-text">MediBook</span>
+      <span class="logo-sub">AI Appointment System</span>
+    </div>
+    <nav class="header-nav">
+      <button class="nav-btn active" onclick="showSection('chat', this)">💬 AI Assistant</button>
+      <button class="nav-btn" onclick="showSection('doctors', this)">👨‍⚕️ Doctors</button>
+      <button class="nav-btn" onclick="showSection('appointments', this)">📋 My Appointments</button>
+      <button class="nav-btn" onclick="showSection('all-appointments', this)">🗂️ All Appointments</button>
+    </nav>
+  </div>
+</header>
+
+<main class="main-layout">
+
+  <aside class="sidebar">
+
+    <div class="card shortcuts-card">
+      <h3 class="card-title">⚡ Quick Shortcuts</h3>
+      <p class="card-hint">Click to auto-fill the chat</p>
+      <div class="shortcut-list" id="shortcutList">
+        <button class="shortcut-btn" onclick="fillChat('I have chest pain and shortness of breath')">❤️ Chest Pain</button>
+        <button class="shortcut-btn" onclick="fillChat('I have severe headache and dizziness')">🧠 Headache</button>
+        <button class="shortcut-btn" onclick="fillChat('I have joint pain and back pain')">🦴 Joint Pain</button>
+        <button class="shortcut-btn" onclick="fillChat('I have a rash and itchy skin')">🩹 Skin Rash</button>
+        <button class="shortcut-btn" onclick="fillChat('I have stomach pain and nausea')">🫁 Stomach Ache</button>
+        <button class="shortcut-btn" onclick="fillChat('I have high fever and body aches')">🌡️ Fever</button>
+        <button class="shortcut-btn" onclick="fillChat('I feel very anxious and cannot sleep')">💬 Anxiety</button>
+        <button class="shortcut-btn" onclick="fillChat('My heart is beating fast and I feel faint')">💓 Palpitations</button>
+      </div>
+    </div>
+
+  </aside>
+
+  <section class="content-area">
+
+    <div class="section active" id="section-chat">
+      <div class="section-header">
+        <h2>💬 AI Health Assistant</h2>
+        <p>Describe your symptoms and our AI will recommend the right specialist for you.</p>
+      </div>
+
+      <div class="chat-container">
+        <div class="chat-messages" id="chatMessages">
+
+          <div class="msg bot-msg">
+            <div class="msg-avatar">🤖</div>
+            <div class="msg-bubble">
+              <p>Hello! I'm your AI health assistant. Tell me what symptoms you're experiencing and I'll help you find the right doctor. You can also use the <strong>Quick Shortcuts</strong> on the left for common symptoms.</p>
+            </div>
+          </div>
+
+        </div>
+
+        <div class="chat-input-area">
+          <textarea
+            id="chatInput"
+            class="chat-textarea"
+            placeholder="e.g. I have chest pain and my left arm hurts..."
+            rows="2"
+            onkeydown="handleChatKey(event)"
+          ></textarea>
+          <button class="send-btn" onclick="sendChat()">
+            <span>Send</span>
+            <span>➤</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="section" id="section-doctors">
+      <div class="section-header">
+        <h2>👨‍⚕️ Our Doctors</h2>
+        <p>Browse all available specialists and book an appointment directly.</p>
+      </div>
+      <div class="doctor-grid" id="doctorGrid">
+      </div>
+    </div>
+
+    <div class="section" id="section-appointments">
+      <div class="section-header">
+        <h2>📋 My Appointments</h2>
+        <p>Enter your email to view your booked appointments.</p>
+      </div>
+      <div class="appt-lookup">
+        <input type="email" id="lookupEmail" placeholder="your@email.com" class="input-field" />
+        <button class="btn-primary" onclick="lookupAppointments()">View Appointments</button>
+      </div>
+      <div id="appointmentsList"></div>
+    </div>
+
+    <div class="section" id="section-all-appointments">
+      <div class="section-header">
+        <div class="section-header-row">
+          <div>
+            <h2>🗂️ All Appointments</h2>
+            <p>Complete list of every booking in the system.</p>
+          </div>
+          <div class="all-appt-controls">
+            <input type="text" id="allApptSearch" class="input-field search-input" placeholder="🔍 Search by name, doctor, specialty..." oninput="filterAllAppointments()" />
+            <button class="btn-primary" onclick="loadAllAppointments()">↻ Refresh</button>
+          </div>
+        </div>
+        <div class="appt-stats" id="apptStats"></div>
+      </div>
+      <div id="allAppointmentsTable"></div>
+    </div>
+
+  </section>
+
+</main>
+
+<div class="modal-overlay" id="bookingModal">
+  <div class="modal">
+    <button class="modal-close" onclick="closeModal()">✕</button>
+    <h2 class="modal-title">📅 Book Appointment</h2>
+
+    <div class="modal-doctor-info" id="modalDoctorInfo"></div>
+
+    <div class="form-grid">
+      <div class="form-group">
+        <label>Your Name *</label>
+        <input type="text" id="pName" class="input-field" placeholder="Full name" />
+      </div>
+      <div class="form-group">
+        <label>Email *</label>
+        <input type="email" id="pEmail" class="input-field" placeholder="your@email.com" />
+      </div>
+      <div class="form-group">
+        <label>Phone</label>
+        <input type="text" id="pPhone" class="input-field" placeholder="+91 9876543210" />
+      </div>
+      <div class="form-group">
+        <label>Date *</label>
+        <input type="date" id="pDate" class="input-field" />
+      </div>
+      <div class="form-group">
+        <label>Time *</label>
+        <select id="pTime" class="input-field">
+          <option value="">Select time</option>
+          <option>09:00 AM</option>
+          <option>10:00 AM</option>
+          <option>11:00 AM</option>
+          <option>12:00 PM</option>
+          <option>02:00 PM</option>
+          <option>03:00 PM</option>
+          <option>04:00 PM</option>
+          <option>05:00 PM</option>
+        </select>
+      </div>
+      <div class="form-group full-width">
+        <label>Reason / Symptoms</label>
+        <textarea id="pReason" class="input-field" rows="3" placeholder="Briefly describe your concern..."></textarea>
+      </div>
+    </div>
+
+    <input type="hidden" id="selectedDoctorId" />
+
+    <div class="modal-actions">
+      <button class="btn-secondary" onclick="closeModal()">Cancel</button>
+      <button class="btn-primary" onclick="submitBooking()">Confirm Booking</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="/static/script.js"></script>
+</body>
+</html>

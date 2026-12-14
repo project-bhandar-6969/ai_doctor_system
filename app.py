@@ -1,170 +1,607 @@
-import os
+
+import logging
 import pickle
+from pathlib import Path
+
 import torch
 import numpy as np
+
 from flask import Flask, render_template, request, jsonify
-from Database import init_db, get_all_doctors, get_doctors_by_specialty, \
-                     get_doctor_by_id, book_appointment, \
-                     get_appointments_by_email, get_all_appointments
+
+from Database import (
+    init_db,
+    search_doctors,
+    get_doctors_by_specialty,
+    get_doctor_by_id,
+    book_appointment,
+    get_appointments_by_email,
+    get_all_appointments,
+    get_all_specialties
+)
+
 from Model import SymptomClassifier
 
+
+# --------------------------------------------------
+# APP CONFIGURATION
+# --------------------------------------------------
+
 app = Flask(__name__)
-app.config["SECRET_KEY"] = "clinic_secret_key_2024"
 
-SAVE_DIR = "saved_model"
+app.config["SECRET_KEY"] = "medibook-secret-key-change-this"
 
-ai_model     = None
-vectorizer   = None
+BASE_DIR = Path(__file__).resolve().parent
+SAVE_DIR = BASE_DIR / "saved_model"
+
+# Minimum confidence required for ordinary AI recommendations.
+# Confidence is measured as a percentage from 0 to 100.
+CONFIDENCE_THRESHOLD = 35.0
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+# --------------------------------------------------
+# AI MODEL GLOBAL VARIABLES
+# --------------------------------------------------
+
+ai_model = None
+vectorizer = None
 label_encoder = None
+device = torch.device("cpu")
+
+
+# --------------------------------------------------
+# LOAD AI MODEL
+# --------------------------------------------------
 
 def load_ai_model():
     global ai_model, vectorizer, label_encoder
+
     try:
-        with open(os.path.join(SAVE_DIR, "vectorizer.pkl"), "rb") as f:
-            vectorizer = pickle.load(f)
-        with open(os.path.join(SAVE_DIR, "label_encoder.pkl"), "rb") as f:
-            label_encoder = pickle.load(f)
-        with open(os.path.join(SAVE_DIR, "model_config.pkl"), "rb") as f:
-            config = pickle.load(f)
+        vectorizer_path = SAVE_DIR / "vectorizer.pkl"
+        encoder_path = SAVE_DIR / "label_encoder.pkl"
+        config_path = SAVE_DIR / "model_config.pkl"
+        model_path = SAVE_DIR / "symptom_model.pth"
 
-        ai_model = SymptomClassifier(config["input_dim"], config["num_classes"])
-        ai_model.load_state_dict(
-            torch.load(os.path.join(SAVE_DIR, "symptom_model.pth"),
-                       map_location=torch.device("cpu"))
-        )
+        required_files = [
+            vectorizer_path,
+            encoder_path,
+            config_path,
+            model_path
+        ]
+
+        for file_path in required_files:
+            if not file_path.exists():
+                raise FileNotFoundError(
+                    f"Required model file not found: {file_path}"
+                )
+
+        # Load preprocessing objects and model configuration.
+        with open(vectorizer_path, "rb") as file:
+            vectorizer = pickle.load(file)
+
+        with open(encoder_path, "rb") as file:
+            label_encoder = pickle.load(file)
+
+        with open(config_path, "rb") as file:
+            config = pickle.load(file)
+
+        input_dim = config["input_dim"]
+        num_classes = config["num_classes"]
+
+        # Create the neural network.
+        ai_model = SymptomClassifier(input_dim, num_classes)
+
+        # Load trained model weights.
+        try:
+            state_dict = torch.load(
+                model_path,
+                map_location=device,
+                weights_only=True
+            )
+        except TypeError:
+            # Compatibility with older PyTorch versions.
+            state_dict = torch.load(
+                model_path,
+                map_location=device
+            )
+
+        ai_model.load_state_dict(state_dict)
+        ai_model.to(device)
         ai_model.eval()
-        print("[AI] Model loaded successfully.")
-    except FileNotFoundError:
-        print("[AI] WARNING: No trained model found. Run 'python training.py' first.")
+
+        logger.info("AI model loaded successfully.")
+
+    except Exception as error:
+        ai_model = None
+        vectorizer = None
+        label_encoder = None
+
+        logger.exception("Could not load AI model: %s", error)
 
 
-def predict_specialty(symptom_text: str):
-    if ai_model is None:
-        return "General Medicine", 0.0
+# --------------------------------------------------
+# CONDITION-BASED SPECIALTY OVERRIDE
+# --------------------------------------------------
 
-    features = vectorizer.transform([symptom_text]).toarray().astype(np.float32)
-    tensor   = torch.tensor(features)
+def detect_specialty_from_condition(message):
+    """
+    Detect specific conditions that should bypass
+    the seven-class symptom classifier.
 
+    Returns a specialty name or None.
+    """
+
+    text = message.lower()
+
+    cancer_keywords = [
+        "cancer",
+        "tumour",
+        "tumor",
+        "oncologist",
+        "oncology",
+        "chemotherapy",
+        "radiotherapy"
+    ]
+
+    if any(keyword in text for keyword in cancer_keywords):
+        return "Oncology"
+
+    return None
+
+
+# --------------------------------------------------
+# PREDICT SPECIALTY USING AI
+# --------------------------------------------------
+
+def predict_specialty(message):
+    """
+    Predict a specialty using the trained symptom classifier.
+
+    Returns:
+        specialty_name
+        confidence_percentage
+    """
+
+    if (
+        ai_model is None
+        or vectorizer is None
+        or label_encoder is None
+    ):
+        raise RuntimeError(
+            "AI model is not loaded. Check the saved_model folder."
+        )
+
+    # Convert text into TF-IDF features.
+    input_vector = vectorizer.transform([message])
+
+    # Convert sparse matrix to PyTorch tensor.
+    input_array = input_vector.toarray()
+
+    input_tensor = torch.tensor(
+        input_array,
+        dtype=torch.float32
+    ).to(device)
+
+    # Make prediction.
     with torch.no_grad():
-        output      = ai_model(tensor)
-        probs       = torch.softmax(output, dim=1)
-        confidence, predicted = torch.max(probs, 1)
+        outputs = ai_model(input_tensor)
 
-    specialty   = label_encoder.inverse_transform(predicted.numpy())[0]
-    conf_pct    = round(confidence.item() * 100, 1)
-    return specialty, conf_pct
+        probabilities = torch.softmax(outputs, dim=1)
 
+        confidence, predicted_class = torch.max(
+            probabilities,
+            dim=1
+        )
+
+    predicted_index = predicted_class.item()
+
+    specialty = label_encoder.inverse_transform(
+        [predicted_index]
+    )[0]
+
+    # Convert probability into percentage.
+    confidence_percentage = round(
+        confidence.item() * 100,
+        1
+    )
+
+    return specialty, confidence_percentage
+
+
+# --------------------------------------------------
+# HOME PAGE
+# --------------------------------------------------
 
 @app.route("/")
-def index():
+def home():
     return render_template("index.html")
 
 
+# --------------------------------------------------
+# GET DOCTORS
+# --------------------------------------------------
+
 @app.route("/api/doctors", methods=["GET"])
 def api_doctors():
-    specialty = request.args.get("specialty", "").strip()
-    if specialty:
-        doctors = get_doctors_by_specialty(specialty)
-    else:
-        doctors = get_all_doctors()
-    return jsonify({"success": True, "doctors": doctors})
 
+    try:
+        specialty = request.args.get("specialty", "").strip()
+        location = request.args.get("location", "").strip()
+        query = request.args.get("q", "").strip()
+
+        doctors = search_doctors(
+            specialty=specialty,
+            location=location,
+            q=query
+        )
+
+        return jsonify({
+            "success": True,
+            "count": len(doctors),
+            "doctors": doctors
+        })
+
+    except Exception as error:
+        logger.exception("Doctor search failed: %s", error)
+
+        return jsonify({
+            "success": False,
+            "message": "Unable to retrieve doctors.",
+            "doctors": []
+        }), 500
+
+
+# --------------------------------------------------
+# AI CHAT / SPECIALTY RECOMMENDATION
+# --------------------------------------------------
 
 @app.route("/api/chat", methods=["POST"])
 def api_chat():
-    data    = request.get_json()
-    message = data.get("message", "").strip()
+
+    data = request.get_json(silent=True) or {}
+
+    message = str(data.get("message", "")).strip()
+    location = str(data.get("location", "")).strip()
 
     if not message:
-        return jsonify({"success": False, "error": "Please describe your symptoms."})
+        return jsonify({
+            "success": False,
+            "message": "Please enter your symptoms or medical concern.",
+            "doctors": []
+        }), 400
 
-    specialty, confidence = predict_specialty(message)
-    doctors   = get_doctors_by_specialty(specialty)
+    if len(message) > 2000:
+        return jsonify({
+            "success": False,
+            "message": "Your message is too long. Please shorten it.",
+            "doctors": []
+        }), 400
 
-    response_text = (
-        f"Based on your symptoms, I recommend seeing a <strong>{specialty}</strong> specialist "
-        f"(confidence: {confidence}%). Here are available doctors:"
-    )
+    try:
 
-    return jsonify({
-        "success"   : True,
-        "message"   : response_text,
-        "specialty" : specialty,
-        "confidence": confidence,
-        "doctors"   : doctors
-    })
+        # ------------------------------------------
+        # CHANGE 1: CONDITION-BASED OVERRIDE
+        # ------------------------------------------
 
+        condition_specialty = detect_specialty_from_condition(
+            message
+        )
+
+        if condition_specialty:
+
+            specialty = condition_specialty
+
+            doctors = get_doctors_by_specialty(
+                specialty,
+                location
+            )
+
+            if doctors:
+                response_message = (
+                    "You mentioned a cancer-related concern. "
+                    "An oncologist is an appropriate specialist "
+                    "to discuss cancer evaluation and treatment. "
+                    "For lung cancer, care may also involve a "
+                    "pulmonologist or thoracic surgeon. "
+                    "These are directory suggestions, not a diagnosis."
+                )
+            else:
+                response_message = (
+                    "You mentioned a cancer-related concern. "
+                    "Oncology is the relevant specialist category, "
+                    "but no matching Oncology doctors were found "
+                    "in the current directory"
+                )
+
+                if location:
+                    response_message += (
+                        f" for {location}."
+                    )
+                else:
+                    response_message += "."
+
+                response_message += (
+                    " Please consult a qualified medical professional."
+                )
+
+            return jsonify({
+                "success": True,
+                "specialty": specialty,
+                "confidence": None,
+                "location": location,
+                "doctors": doctors,
+                "message": response_message
+            })
+
+        # ------------------------------------------
+        # ORDINARY AI SYMPTOM CLASSIFICATION
+        # ------------------------------------------
+
+        specialty, confidence = predict_specialty(message)
+
+        # ------------------------------------------
+        # CHANGE 2: CONFIDENCE THRESHOLD
+        # ------------------------------------------
+
+        if confidence < CONFIDENCE_THRESHOLD:
+
+            return jsonify({
+                "success": True,
+                "specialty": None,
+                "confidence": confidence,
+                "location": location,
+                "doctors": [],
+                "message": (
+                    "I couldn't confidently identify the appropriate "
+                    "specialty from your description. "
+                    "Please describe your symptoms in more detail, "
+                    "or search directly by medical specialty. "
+                    "This tool does not provide a medical diagnosis."
+                )
+            })
+
+        # ------------------------------------------
+        # FETCH MATCHING DOCTORS
+        # ------------------------------------------
+
+        doctors = get_doctors_by_specialty(
+            specialty,
+            location
+        )
+
+        if doctors:
+            response_message = (
+                f"Based on the symptoms you described, "
+                f"the suggested specialty is {specialty}. "
+                f"AI confidence score: {confidence}%. "
+                f"Here are the matching doctors."
+            )
+        else:
+            response_message = (
+                f"The suggested specialty is {specialty} "
+                f"(AI confidence: {confidence}%), but no matching "
+                f"doctors were found"
+            )
+
+            if location:
+                response_message += f" in {location}."
+
+            else:
+                response_message += " in the current directory."
+
+        return jsonify({
+            "success": True,
+            "specialty": specialty,
+            "confidence": confidence,
+            "location": location,
+            "doctors": doctors,
+            "message": response_message
+        })
+
+    except RuntimeError as error:
+        logger.error("AI model error: %s", error)
+
+        return jsonify({
+            "success": False,
+            "message": (
+                "The AI recommendation system is currently unavailable. "
+                "You can still search doctors directly using the "
+                "doctor directory."
+            ),
+            "doctors": []
+        }), 503
+
+    except Exception as error:
+        logger.exception("Chat recommendation failed: %s", error)
+
+        return jsonify({
+            "success": False,
+            "message": "Something went wrong. Please try again.",
+            "doctors": []
+        }), 500
+
+
+# --------------------------------------------------
+# BOOK APPOINTMENT
+# --------------------------------------------------
 
 @app.route("/api/book", methods=["POST"])
 def api_book():
-    data = request.get_json()
-    required = ["patient_name", "patient_email", "doctor_id", "appt_date", "appt_time"]
 
-    # 1. Check for missing fields
-    for field in required:
-        if not data.get(field):
-            return jsonify({"success": False, "error": f"Missing field: {field}"})
+    data = request.get_json(silent=True) or {}
 
-    # 2. Safely validate and convert doctor_id
+    patient_name = str(data.get("patient_name", "")).strip()
+    patient_email = str(data.get("patient_email", "")).strip()
+    patient_phone = str(data.get("patient_phone", "")).strip()
+    appt_date = str(data.get("appt_date", "")).strip()
+    appt_time = str(data.get("appt_time", "")).strip()
+    reason = str(data.get("reason", "")).strip()
+
+    doctor_id = data.get("doctor_id")
+
+    # Validate required fields.
+    if not all([
+        patient_name,
+        patient_email,
+        patient_phone,
+        appt_date,
+        appt_time,
+        doctor_id
+    ]):
+        return jsonify({
+            "success": False,
+            "message": "Please fill in all required fields."
+        }), 400
+
     try:
-        valid_doctor_id = int(data["doctor_id"])
+        doctor_id = int(doctor_id)
+
     except (ValueError, TypeError):
-        return jsonify({"success": False, "error": "Invalid doctor ID. It must be a valid number."})
+        return jsonify({
+            "success": False,
+            "message": "Invalid doctor ID."
+        }), 400
 
-    # 3. Verify the doctor exists
-    doctor = get_doctor_by_id(valid_doctor_id)
-    if not doctor:
-        return jsonify({"success": False, "error": "Doctor not found."})
+    try:
 
-    # 4. Book the appointment using the validated ID
-    appt_id = book_appointment(
-        patient_name=data["patient_name"],
-        patient_email=data["patient_email"],
-        patient_phone=data.get("patient_phone", ""),
-        doctor_id=valid_doctor_id,
-        appt_date=data["appt_date"],
-        appt_time=data["appt_time"],
-        reason=data.get("reason", "")
-    )
+        doctor = get_doctor_by_id(doctor_id)
 
-    return jsonify({
-        "success": True,
-        "message": f"Appointment booked with {doctor['name']} on {data['appt_date']} at {data['appt_time']}.",
-        "appt_id": appt_id,
-        "doctor_name": doctor["name"],
-        "specialty": doctor["specialty"]
-    })
+        if not doctor:
+            return jsonify({
+                "success": False,
+                "message": "Doctor not found."
+            }), 404
+
+        appointment_id = book_appointment(
+            patient_name,
+            patient_email,
+            patient_phone,
+            doctor_id,
+            appt_date,
+            appt_time,
+            reason
+        )
+
+        if not appointment_id:
+            return jsonify({
+                "success": False,
+                "message": "Unable to book appointment."
+            }), 500
+
+        return jsonify({
+            "success": True,
+            "message": "Appointment booked successfully!",
+            "appt_id": appointment_id,
+            "doctor": doctor
+        })
+
+    except Exception as error:
+        logger.exception("Appointment booking failed: %s", error)
+
+        return jsonify({
+            "success": False,
+            "message": "An error occurred while booking the appointment."
+        }), 500
+
+
+# --------------------------------------------------
+# GET ALL APPOINTMENTS
+# --------------------------------------------------
 
 @app.route("/api/all-appointments", methods=["GET"])
 def api_all_appointments():
-    appointments = get_all_appointments()
-    return jsonify({"success": True, "appointments": appointments})
 
+    try:
+        appointments = get_all_appointments()
+
+        return jsonify({
+            "success": True,
+            "appointments": appointments
+        })
+
+    except Exception as error:
+        logger.exception("Could not retrieve appointments: %s", error)
+
+        return jsonify({
+            "success": False,
+            "appointments": [],
+            "message": "Unable to retrieve appointments."
+        }), 500
+
+
+# --------------------------------------------------
+# GET APPOINTMENTS BY PATIENT EMAIL
+# --------------------------------------------------
 
 @app.route("/api/my-appointments", methods=["GET"])
 def api_my_appointments():
-    email = request.args.get("email", "").strip()
-    if not email:
-        return jsonify({"success": False, "error": "Email is required."})
-    appointments = get_appointments_by_email(email)
-    return jsonify({"success": True, "appointments": appointments})
 
+    email = request.args.get("email", "").strip()
+
+    if not email:
+        return jsonify({
+            "success": False,
+            "message": "Please provide your email address.",
+            "appointments": []
+        }), 400
+
+    try:
+        appointments = get_appointments_by_email(email)
+
+        return jsonify({
+            "success": True,
+            "appointments": appointments
+        })
+
+    except Exception as error:
+        logger.exception("Could not retrieve patient appointments: %s", error)
+
+        return jsonify({
+            "success": False,
+            "appointments": [],
+            "message": "Unable to retrieve your appointments."
+        }), 500
+
+
+# --------------------------------------------------
+# GET AVAILABLE SPECIALTIES
+# --------------------------------------------------
 
 @app.route("/api/specialties", methods=["GET"])
 def api_specialties():
-    specialties = [
-        {"name": "Cardiology",       "icon": "❤️",  "desc": "Heart & Blood Vessels"},
-        {"name": "Neurology",        "icon": "🧠",  "desc": "Brain & Nervous System"},
-        {"name": "Orthopedics",      "icon": "🦴",  "desc": "Bones & Joints"},
-        {"name": "Dermatology",      "icon": "🩹",  "desc": "Skin, Hair & Nails"},
-        {"name": "Gastroenterology", "icon": "🫁",  "desc": "Digestive System"},
-        {"name": "General Medicine", "icon": "🩺",  "desc": "General Health & Wellness"},
-        {"name": "Psychiatry",       "icon": "💬",  "desc": "Mental Health"},
-    ]
-    return jsonify({"success": True, "specialties": specialties})
 
+    try:
+        specialties = get_all_specialties()
+
+        return jsonify({
+            "success": True,
+            "specialties": specialties
+        })
+
+    except Exception as error:
+        logger.exception("Could not retrieve specialties: %s", error)
+
+        return jsonify({
+            "success": False,
+            "specialties": [],
+            "message": "Unable to retrieve specialties."
+        }), 500
+
+
+# --------------------------------------------------
+# START APPLICATION
+# --------------------------------------------------
 
 if __name__ == "__main__":
+
     init_db()
+
     load_ai_model()
-    app.run(debug=True, port=5000)
+
+    app.run(
+        host="127.0.0.1",
+        port=5000,
+        debug=True
+    )

@@ -68,6 +68,12 @@
         </div>
 
         <div class="chat-input-area">
+          <input
+            type="text"
+            id="chatLocation"
+            class="input-field"
+            placeholder="Your location (e.g. Kolkata, Howrah)..."
+          />
           <textarea
             id="chatInput"
             class="chat-textarea"
@@ -83,14 +89,47 @@
       </div>
     </div>
 
-    <div class="section" id="section-doctors">
-      <div class="section-header">
-        <h2>👨‍⚕️ Our Doctors</h2>
-        <p>Browse all available specialists and book an appointment directly.</p>
-      </div>
-      <div class="doctor-grid" id="doctorGrid">
-      </div>
-    </div>
+<div class="section" id="section-doctors">
+  <div class="section-header">
+    <h2>👨‍⚕️ Our Doctors</h2>
+    <p>Browse all available specialists and book an appointment directly.</p>
+  </div>
+
+  <!-- Doctor Search Filters -->
+  <div class="doctor-directory-filters">
+
+    <input
+      type="text"
+      id="doctorSearchInput"
+      class="input-field"
+      placeholder="Search doctor name or qualification..."
+    />
+
+    <input
+      type="text"
+      id="doctorLocationInput"
+      class="input-field"
+      placeholder="Search by location (e.g. Kolkata, Howrah)..."
+    />
+
+    <select id="specialtyFilter" class="input-field">
+      <option value="">All Specialties</option>
+    </select>
+
+    <button
+      class="btn-primary"
+      id="applyDoctorFilters"
+      onclick="loadDoctors()"
+    >
+      Search Doctors
+    </button>
+
+  </div>
+
+  <div class="doctor-grid" id="doctorGrid">
+  </div>
+</div>
+
 
     <div class="section" id="section-appointments">
       <div class="section-header">
